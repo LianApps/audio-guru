@@ -24,11 +24,23 @@ button:disabled{opacity:.4}
 label{display:block}
 input[type=range]{width:100%;height:36px;accent-color:var(--accent)}
 #status{color:var(--soft);min-height:1.5em}
+.wall main{background:color-mix(in srgb,var(--bg) 90%,transparent);border-radius:20px}
+summary{font-weight:600;min-height:48px;padding:12px 0;cursor:pointer}
 </style>
 </head>
 <body>
 <main>
 <h1>Vocal Booth</h1>
+<details>
+  <summary>Settings</summary>
+  <label>Wallpaper
+    <select id="wallpaper">
+      <option value="">Current (plain)</option>
+      <option value="🍉">Watermelons</option>
+      <option value="🐶">Puppies</option>
+    </select>
+  </label>
+</details>
 <canvas id="wave" aria-label="Waveform of your take"></canvas>
 <div class="row">
   <button id="rec">Record</button>
@@ -95,6 +107,19 @@ for(const [name,p] of Object.entries(presets)){
 const notes={'C major':[48,55,60,64],'G major':[43,55,59,62],'D major':[50,57,62,66],'A minor':[45,52,57,60],'E minor':[40,52,55,59],'F major':[41,53,57,60]};
 for(const n in notes)$('chord').add(new Option(n,n));
 $('chord').onchange=()=>{if(playing)play()};
+
+// Wallpapers are a repeating emoji tile, so no image files are needed
+function setWallpaper(icon){
+  const tile=`<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140"><text x="12" y="55" font-size="44">${icon}</text><text x="82" y="125" font-size="44">${icon}</text></svg>`;
+  document.body.style.backgroundImage=icon?`url("data:image/svg+xml,${encodeURIComponent(tile)}")`:'';
+  document.body.classList.toggle('wall',!!icon);
+  $('wallpaper').value=icon;
+}
+$('wallpaper').onchange=e=>{
+  setWallpaper(e.target.value);
+  try{localStorage.setItem('wallpaper',e.target.value)}catch{}
+};
+try{setWallpaper(localStorage.getItem('wallpaper')||'')}catch{}
 
 let ac,take,recorder,playing,wav;
 const ctx=()=>{ac=ac||new AudioContext();ac.resume();return ac};
