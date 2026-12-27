@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Vocal Booth">
+<title>Vocal Booth</title>
+<style>
+:root{color-scheme:light dark;--bg:#eceaf6;--panel:#fff;--ink:#1d1840;--soft:#635e80;--line:#cdc9e0;--accent:#5b3fd6;--rec:#d92d55}
+@media(prefers-color-scheme:dark){:root{--bg:#17132e;--panel:#231e42;--ink:#f1efff;--soft:#aaa4cc;--line:#423b6b;--accent:#9d86ff;--rec:#ff5c7f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:900px;margin:auto;padding:20px}
+h1{font:600 34px ui-rounded,-apple-system,sans-serif;margin:0 0 12px}
+h2{font-size:19px;margin:24px 0 8px}
+canvas{width:100%;height:180px;background:var(--panel);border-radius:14px;display:block}
+.row{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0;align-items:center}
+button,select,.file{font:inherit;min-height:48px;padding:10px 18px;border-radius:24px;border:1px solid var(--line);background:var(--panel);color:var(--ink)}
+button:disabled{opacity:.4}
+#rec{background:var(--rec);border-color:var(--rec);color:#fff;font-weight:600}
+[aria-pressed=true]{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px 24px}
+label{display:block}
+input[type=range]{width:100%;height:36px;accent-color:var(--accent)}
+#status{color:var(--soft);min-height:1.5em}
+</style>
+</head>
+<body>
+<main>
+<h1>Vocal Booth</h1>
+<canvas id="wave" aria-label="Waveform of your take"></canvas>
+<div class="row">
+  <button id="rec">Record</button>
+  <button id="play" disabled>Play</button>
+  <label class="file">Import audio<input id="file" type="file" accept="audio/*" hidden></label>
+  <button id="save" disabled>Export WAV</button>
+</div>
+<p id="status" role="status">Put on headphones, then tap Record.</p>
+<div class="grid" id="trim"></div>
+<h2>Voice style</h2>
+<div class="row" id="presets"></div>
+<div class="grid" id="fx"></div>
+<h2>Backing pad</h2>
+<div class="row"><select id="chord" aria-label="Backing chord"><option value="">Off</option></select></div>
+<div class="grid" id="pad"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+// key: [label, min, max, default]
+const controls={
+  trim:{start:['Trim start (%)',0,100,0],end:['Trim end (%)',0,100,100]},
+  fx:{gate:['Noise gate',0,100,15],lowcut:['Rumble cut (Hz)',20,250,80],warmth:['Warmth (dB)',-12,12,0],
+      presence:['Clarity (dB)',-12,12,0],air:['Air (dB)',-12,12,0],comp:['Smooth volume',0,100,35],
+      double:['Doubling',0,100,0],echo:['Echo',0,100,0],reverb:['Reverb',0,100,15]},
+  pad:{padvol:['Pad volume',0,100,30]}
+};
+const v={};
+for(const [box,set] of Object.entries(controls))
+  for(const [k,[name,min,max,def]] of Object.entries(set)){
+    v[k]=def;
+    const l=document.createElement('label');
+    l.innerHTML=`${name}: <output>${def}</output><input type="range" id="${k}" min="${min}" max="${max}" value="${def}">`;
+    $(box).append(l);
+    const i=l.querySelector('input');
+    i.oninput=()=>{v[k]=+i.value;l.querySelector('output').value=i.value;draw()};
+    i.onchange=()=>{if(playing)play()};
+  }
+
+const presets={
+  Natural:{warmth:0,presence:0,air:0,comp:35,double:0,echo:0,reverb:15},
+  'Pop shine':{warmth:-2,presence:4,air:6,comp:65,double:30,echo:12,reverb:22},
+  'Warm ballad':{warmth:4,presence:1,air:2,comp:45,double:10,echo:8,reverb:45},
+  'Big chorus':{warmth:1,presence:3,air:4,comp:60,double:80,echo:30,reverb:40}
+};
+for(const [name,p] of Object.entries(presets)){
+  const b=document.createElement('button');b.textContent=name;
+  b.onclick=()=>{
+    for(const k in p){$(k).value=p[k];$(k).dispatchEvent(new Event('input'))}
+    [...$('presets').children].forEach(x=>x.setAttribute('aria-pressed',x===b));
+    if(playing)play();
+  };
+  $('presets').append(b);
+}
+
+const notes={'C major':[48,55,60,64],'G major':[43,55,59,62],'D major':[50,57,62,66],'A minor':[45,52,57,60],'E minor':[40,52,55,59],'F major':[41,53,57,60]};
+for(const n in notes)$('chord').add(new Option(n,n));
+$('chord').onchange=()=>{if(playing)play()};
+
+let ac,take,recorder,playing,wav;
+const ctx=()=>{ac=ac||new AudioContext();ac.resume();return ac};
+const session=t=>{if(navigator.audioSession)navigator.audioSession.type=t};
+const say=t=>$('status').textContent=t;
+
+async function load(blob){
+  try{
+    take=await ctx().decodeAudioData(await blob.arrayBuffer());
+    $('play').disabled=$('save').disabled=false;wav=null;draw();
+    say('Take loaded. Pick a voice style, then tap Play.');
+  }catch{say('That audio could not be read. Try a WAV, M4A or MP3 file.')}
+}
+$('file').onchange=e=>{const f=e.target.files[0];if(f){stop();load(f)}};
+
+$('rec').onclick=async()=>{
+  if(recorder){recorder.stop();return}
+  stop();session('play-and-record');
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    const chunks=[];
+    recorder=new MediaRecorder(stream);
+    recorder.ondataavailable=e=>chunks.push(e.data);
+    recorder.onstop=()=>{
+      stream.getTracks().forEach(t=>t.stop());
+      const type=recorder.mimeType;recorder=null;session('playback');
+      $('rec').textContent='Record';load(new Blob(chunks,{type}));
+    };
+    recorder.start();$('rec').textContent='Stop recording';say('Recording…');
+  }catch{say('Microphone unavailable. Open the app over https and allow microphone access.')}
+};
+
+function draw(){
+  const c=$('wave'),g=c.getContext('2d'),w=c.width=c.clientWidth*2,h=c.height=360;
+  if(!take)return;
+  const d=take.getChannelData(0),step=Math.max(1,Math.floor(d.length/w));
+  const style=getComputedStyle(document.documentElement);
+  for(let x=0;x<w;x+=3){
+    let peak=0;
+    for(let i=x*step;i<(x+1)*step&&i<d.length;i++)peak=Math.max(peak,Math.abs(d[i]));
+    const p=x/w*100;
+    g.fillStyle=style.getPropertyValue(p>=v.start&&p<=v.end?'--accent':'--line');
+    g.fillRect(x,h/2-peak*h/2,2,Math.max(2,peak*h));
+  }
+}
+addEventListener('resize',draw);
+
+// Trim the take and quiet the gaps between phrases
+function prepare(c){
+  const sr=take.sampleRate,a=Math.floor(take.length*v.start/100),b=Math.floor(take.length*v.end/100);
+  const out=c.createBuffer(1,Math.max(1,b-a),sr),d=out.getChannelData(0);
+  d.set(take.getChannelData(0).subarray(a,a+d.length));
+  const limit=v.gate/100*.08,fall=Math.exp(-1/(sr*.08));
+  let env=0,gain=1;
+  for(let i=0;i<d.length;i++){
+    env=Math.max(Math.abs(d[i]),env*fall);
+    gain+=((env<limit?.08:1)-gain)*.002;
+    d[i]*=gain;
+  }
+  return out;
+}
+
+// The same signal chain is used for playback and export
+function build(c,buf){
+  const node=(n,props={})=>{for(const k in props){const t=n[k];t instanceof AudioParam?t.value=props[k]:n[k]=props[k]}return n};
+  const gain=x=>node(c.createGain(),{gain:x});
+  const filter=(type,frequency,g=0)=>node(c.createBiquadFilter(),{type,frequency,gain:g});
+  const master=node(c.createDynamicsCompressor(),{threshold:-3,knee:0,ratio:20,attack:.002});
+  master.connect(c.destination);
+  const src=node(c.createBufferSource(),{buffer:buf});
+  const chain=[src,filter('highpass',v.lowcut),filter('lowshelf',220,v.warmth),filter('peaking',3200,v.presence),
+    filter('highshelf',9000,v.air),node(c.createDynamicsCompressor(),{threshold:-v.comp*.4,ratio:1+v.comp/20,attack:.005,release:.15}),gain(1+v.comp/200)];
+  chain.reduce((a,b)=>a.connect(b));
+  const voice=chain.at(-1),sources=[src];
+  voice.connect(master);
+
+  for(const [time,rate] of [[.018,.7],[.031,.9]]){
+    const d=node(c.createDelay(),{delayTime:time}),lfo=node(c.createOscillator(),{frequency:rate}),depth=gain(.003);
+    lfo.connect(depth).connect(d.delayTime);
+    voice.connect(d).connect(gain(v.double/200)).connect(master);
+    sources.push(lfo);
+  }
+  const echo=node(c.createDelay(),{delayTime:.32});
+  voice.connect(gain(v.echo/150)).connect(echo);
+  echo.connect(gain(.35)).connect(echo);
+  echo.connect(master);
+
+  const ir=c.createBuffer(2,c.sampleRate*2.5,c.sampleRate);
+  for(let ch=0;ch<2;ch++){
+    const d=ir.getChannelData(ch);
+    for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3);
+  }
+  voice.connect(node(c.createConvolver(),{buffer:ir})).connect(gain(v.reverb/100)).connect(master);
+
+  if($('chord').value){
+    const soft=filter('lowpass',900),level=gain(0),t=c.currentTime;
+    level.gain.setValueAtTime(0,t);
+    level.gain.linearRampToValueAtTime(v.padvol/1500,t+.4);
+    level.gain.setValueAtTime(v.padvol/1500,t+Math.max(.4,buf.duration));
+    level.gain.linearRampToValueAtTime(0,t+buf.duration+1.5);
+    soft.connect(level).connect(master);
+    for(const n of notes[$('chord').value])for(const detune of [-7,7]){
+      const o=node(c.createOscillator(),{type:'sawtooth',frequency:440*2**((n-69)/12),detune});
+      o.connect(soft);sources.push(o);
+    }
+  }
+  return {src,sources,length:buf.duration+2.5};
+}
+
+function stop(){
+  if(!playing)return;
+  playing.sources.forEach(s=>s.stop());
+  playing.master.close();playing=null;$('play').textContent='Play';
+}
+function play(){
+  stop();session('playback');
+  const c=new AudioContext();c.resume();
+  const g=build(c,prepare(c));
+  g.sources.forEach(s=>s.start());
+  playing={sources:g.sources,master:c};$('play').textContent='Stop';
+  const mine=playing;
+  setTimeout(()=>{if(playing===mine)stop()},g.length*1000);
+}
+$('play').onclick=()=>playing?stop():play();
+
+function toWav(buf){
+  const n=buf.length,ch=buf.numberOfChannels,size=n*ch*2,view=new DataView(new ArrayBuffer(44+size));
+  const text=(o,s)=>[...s].forEach((x,i)=>view.setUint8(o+i,x.charCodeAt(0)));
+  text(0,'RIFF');view.setUint32(4,36+size,true);text(8,'WAVEfmt ');
+  view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,ch,true);
+  view.setUint32(24,buf.sampleRate,true);view.setUint32(28,buf.sampleRate*ch*2,true);
+  view.setUint16(32,ch*2,true);view.setUint16(34,16,true);text(36,'data');view.setUint32(40,size,true);
+  for(let k=0;k<ch;k++){
+    const d=buf.getChannelData(k);
+    for(let i=0;i<n;i++)view.setInt16(44+(i*ch+k)*2,Math.max(-1,Math.min(1,d[i]))*32767,true);
+  }
+  return new File([view],'my-vocal.wav',{type:'audio/wav'});
+}
+
+// Two taps: iPadOS only opens the share sheet directly from a tap
+$('save').onclick=async()=>{
+  if(wav){
+    if(navigator.canShare?.({files:[wav]}))await navigator.share({files:[wav]}).catch(()=>{});
+    else{const a=document.createElement('a');a.href=URL.createObjectURL(wav);a.download=wav.name;a.click()}
+    wav=null;$('save').textContent='Export WAV';return;
+  }
+  stop();say('Preparing your file…');
+  const probe=prepare(ctx());
+  const off=new OfflineAudioContext(2,Math.ceil((probe.duration+2.5)*probe.sampleRate),probe.sampleRate);
+  build(off,probe).sources.forEach(s=>s.start());
+  wav=toWav(await off.startRendering());
+  $('save').textContent='Save file';say('Ready. Tap Save file.');
+};
+</script>
+</body>
+</html>
