@@ -71,12 +71,21 @@ const presets={
   Natural:{warmth:0,presence:0,air:0,comp:35,double:0,echo:0,reverb:15},
   'Pop shine':{warmth:-2,presence:4,air:6,comp:65,double:30,echo:12,reverb:22},
   'Warm ballad':{warmth:4,presence:1,air:2,comp:45,double:10,echo:8,reverb:45},
-  'Big chorus':{warmth:1,presence:3,air:4,comp:60,double:80,echo:30,reverb:40}
+  'Big chorus':{warmth:1,presence:3,air:4,comp:60,double:80,echo:30,reverb:40},
+  'Intimate whisper':{warmth:3,presence:2,air:7,comp:75,double:0,echo:0,reverb:8},
+  'Smooth R&B':{warmth:3,presence:2,air:5,comp:55,double:25,echo:18,reverb:28},
+  'Rock edge':{lowcut:110,warmth:2,presence:7,air:1,comp:85,double:20,echo:15,reverb:14},
+  'Rap upfront':{lowcut:90,warmth:2,presence:5,air:3,comp:80,double:12,echo:4,reverb:5},
+  'Dream pop':{warmth:-3,presence:-1,air:8,comp:50,double:65,echo:45,reverb:75},
+  'Concert hall':{warmth:1,presence:1,air:2,comp:30,double:0,echo:5,reverb:90},
+  'Retro slapback':{lowcut:120,warmth:3,presence:3,air:-5,comp:55,double:0,echo:55,reverb:10},
+  'Old radio':{lowcut:250,warmth:-12,presence:10,air:-12,comp:90,double:0,echo:0,reverb:4}
 };
 for(const [name,p] of Object.entries(presets)){
   const b=document.createElement('button');b.textContent=name;
   b.onclick=()=>{
-    for(const k in p){$(k).value=p[k];$(k).dispatchEvent(new Event('input'))}
+    const all={lowcut:80,...p};
+    for(const k in all){$(k).value=all[k];$(k).dispatchEvent(new Event('input'))}
     [...$('presets').children].forEach(x=>x.setAttribute('aria-pressed',x===b));
     if(playing)play();
   };
