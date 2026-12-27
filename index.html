@@ -26,6 +26,9 @@ input[type=range]{width:100%;height:36px;accent-color:var(--accent)}
 #status{color:var(--soft);min-height:1.5em}
 .wall main{background:color-mix(in srgb,var(--bg) 90%,transparent);border-radius:20px}
 summary{font-weight:600;min-height:48px;padding:12px 0;cursor:pointer}
+#time{font-size:30px;font-variant-numeric:tabular-nums;text-align:center;margin:10px 0 0}
+#takes button{flex:1;text-align:left}
+#takes .del{flex:0}
 </style>
 </head>
 <body>
@@ -42,6 +45,7 @@ summary{font-weight:600;min-height:48px;padding:12px 0;cursor:pointer}
   </label>
 </details>
 <canvas id="wave" aria-label="Waveform of your take"></canvas>
+<div id="time" role="timer">0:00</div>
 <div class="row">
   <button id="rec">Record</button>
   <button id="play" disabled>Play</button>
@@ -50,6 +54,10 @@ summary{font-weight:600;min-height:48px;padding:12px 0;cursor:pointer}
 </div>
 <p id="status" role="status">Put on headphones, then tap Record.</p>
 <div class="grid" id="trim"></div>
+<details id="library" open>
+  <summary>My recordings</summary>
+  <div id="takes"></div>
+</details>
 <h2>Voice style</h2>
 <div class="row" id="presets"></div>
 <div class="grid" id="fx"></div>
@@ -75,7 +83,7 @@ for(const [box,set] of Object.entries(controls))
     l.innerHTML=`${name}: <output>${def}</output><input type="range" id="${k}" min="${min}" max="${max}" value="${def}">`;
     $(box).append(l);
     const i=l.querySelector('input');
-    i.oninput=()=>{v[k]=+i.value;l.querySelector('output').value=i.value;draw()};
+    i.oninput=()=>{v[k]=+i.value;l.querySelector('output').value=i.value;draw();if(box==='trim'&&!playing&&!recorder)showLength()};
     i.onchange=()=>{if(playing)play()};
   }
 
@@ -121,6 +129,52 @@ $('wallpaper').onchange=e=>{
 };
 try{setWallpaper(localStorage.getItem('wallpaper')||'')}catch{}
 
+const clock=t=>`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;
+let ticker,current;
+const showLength=()=>$('time').textContent=take?`0:00 / ${clock(take.duration*Math.max(0,v.end-v.start)/100)}`:'0:00';
+
+// Recordings are kept in the browser's IndexedDB on this device
+const db=new Promise((ok,fail)=>{
+  const r=indexedDB.open('vocal-booth',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('takes',{keyPath:'id'});
+  r.onsuccess=()=>ok(r.result);r.onerror=()=>fail(r.error);
+});
+const store=async(mode,action)=>{
+  const d=await db;
+  return new Promise((ok,fail)=>{
+    const t=d.transaction('takes',mode),r=action(t.objectStore('takes'));
+    t.oncomplete=()=>ok(r.result);t.onerror=t.onabort=()=>fail(t.error);
+  });
+};
+async function listTakes(){
+  const all=await store('readonly',o=>o.getAll());
+  $('takes').textContent=all.length?'':'No recordings yet.';
+  for(const item of all.reverse()){
+    const row=document.createElement('div'),pick=document.createElement('button'),del=document.createElement('button');
+    row.className='row';del.className='del';del.textContent='Delete';
+    pick.textContent=item.name;pick.setAttribute('aria-pressed',item.id===current);
+    pick.onclick=()=>{if(recorder)return;stop();current=item.id;load(new Blob([item.data]));listTakes()};
+    del.onclick=async()=>{
+      if(recorder||!confirm(`Delete "${item.name}"?`))return;
+      await store('readwrite',o=>o.delete(item.id));
+      if(item.id===current){
+        stop();take=wav=current=null;$('play').disabled=$('save').disabled=true;draw();showLength();
+      }
+      listTakes();
+    };
+    row.append(pick,del);$('takes').append(row);
+  }
+}
+async function keep(blob,name){
+  stop();
+  if(!await load(blob))return;
+  try{
+    const id=Date.now(),data=await blob.arrayBuffer();
+    await store('readwrite',o=>o.put({id,data,name:name||`Take, ${new Date(id).toLocaleString()}`}));
+    current=id;await listTakes();
+  }catch{say('This take could not be saved on the device. Export it to keep it.')}
+}
+
 let ac,take,recorder,playing,wav;
 const ctx=()=>{ac=ac||new AudioContext();ac.resume();return ac};
 const session=t=>{if(navigator.audioSession)navigator.audioSession.type=t};
@@ -129,11 +183,12 @@ const say=t=>$('status').textContent=t;
 async function load(blob){
   try{
     take=await ctx().decodeAudioData(await blob.arrayBuffer());
-    $('play').disabled=$('save').disabled=false;wav=null;draw();
-    say('Take loaded. Pick a voice style, then tap Play.');
+    $('play').disabled=$('save').disabled=false;wav=null;$('save').textContent='Export WAV';
+    for(const [k,x] of [['start',0],['end',100]]){$(k).value=x;$(k).dispatchEvent(new Event('input'))}
+    say('Take loaded. Pick a voice style, then tap Play.');return true;
   }catch{say('That audio could not be read. Try a WAV, M4A or MP3 file.')}
 }
-$('file').onchange=e=>{const f=e.target.files[0];if(f){stop();load(f)}};
+$('file').onchange=e=>{const f=e.target.files[0];if(f){keep(f,f.name)}};
 
 $('rec').onclick=async()=>{
   if(recorder){recorder.stop();return}
@@ -146,9 +201,12 @@ $('rec').onclick=async()=>{
     recorder.onstop=()=>{
       stream.getTracks().forEach(t=>t.stop());
       const type=recorder.mimeType;recorder=null;session('playback');
-      $('rec').textContent='Record';load(new Blob(chunks,{type}));
+      clearInterval(ticker);$('rec').textContent='Record';showLength();
+      $('play').disabled=$('save').disabled=!take;keep(new Blob(chunks,{type}));
     };
-    recorder.start();$('rec').textContent='Stop recording';say('Recording…');
+    recorder.start();$('play').disabled=$('save').disabled=true;
+    const began=Date.now();$('time').textContent='0:00';
+    ticker=setInterval(()=>$('time').textContent=clock((Date.now()-began)/1000),200);$('rec').textContent='Stop recording';say('Recording…');
   }catch{say('Microphone unavailable. Open the app over https and allow microphone access.')}
 };
 
@@ -233,14 +291,16 @@ function stop(){
   if(!playing)return;
   playing.sources.forEach(s=>s.stop());
   playing.master.close();playing=null;$('play').textContent='Play';
+  clearInterval(ticker);showLength();
 }
 function play(){
   stop();session('playback');
   const c=new AudioContext();c.resume();
-  const g=build(c,prepare(c));
+  const buf=prepare(c),g=build(c,buf);
   g.sources.forEach(s=>s.start());
   playing={sources:g.sources,master:c};$('play').textContent='Stop';
   const mine=playing;
+  ticker=setInterval(()=>$('time').textContent=`${clock(Math.min(c.currentTime,buf.duration))} / ${clock(buf.duration)}`,200);
   setTimeout(()=>{if(playing===mine)stop()},g.length*1000);
 }
 $('play').onclick=()=>playing?stop():play();
@@ -273,6 +333,7 @@ $('save').onclick=async()=>{
   wav=toWav(await off.startRendering());
   $('save').textContent='Save file';say('Ready. Tap Save file.');
 };
+listTakes().catch(()=>$('takes').textContent='Saving recordings is not available in this browser.');
 </script>
 </body>
 </html>
