@@ -58,9 +58,14 @@ summary{font-weight:600;min-height:48px;padding:12px 0;cursor:pointer}
   <summary>My recordings</summary>
   <div id="takes"></div>
 </details>
+<p>Tap the waveform, then Split. Sliders and styles change only the selected section.</p>
+<div class="row"><button id="split">Split at marker</button><button id="join">Join to previous</button></div>
+<div class="row" id="sections"></div>
 <h2>Voice style</h2>
 <div class="row" id="presets"></div>
 <div class="grid" id="fx"></div>
+<h2>Voice transform</h2>
+<div class="grid" id="voice"></div>
 <h2>Backing pad</h2>
 <div class="row"><select id="chord" aria-label="Backing chord"><option value="">Off</option></select></div>
 <div class="grid" id="pad"></div>
@@ -73,9 +78,13 @@ const controls={
   fx:{gate:['Noise gate',0,100,15],lowcut:['Rumble cut (Hz)',20,250,80],warmth:['Warmth (dB)',-12,12,0],
       presence:['Clarity (dB)',-12,12,0],air:['Air (dB)',-12,12,0],comp:['Smooth volume',0,100,35],
       double:['Doubling',0,100,0],echo:['Echo',0,100,0],reverb:['Reverb',0,100,15]},
+  voice:{pitch:['Pitch (semitones, 12 = octave)',-12,12,0],harmony:['Harmony interval (semitones)',-12,12,7],
+      harmvol:['Harmony volume',0,100,0],robot:['Robot',0,100,0],grit:['Grit',0,100,0],
+      wobble:['Wobble (vibrato)',0,100,0],tremolo:['Pulse (tremolo)',0,100,0]},
   pad:{padvol:['Pad volume',0,100,30]}
 };
-const v={};
+const v={},fxKeys=[...Object.keys(controls.fx),'pitch','harmony','harmvol','robot','grit','wobble','tremolo'];
+let parts=[],sel=0,cursor=.5;
 for(const [box,set] of Object.entries(controls))
   for(const [k,[name,min,max,def]] of Object.entries(set)){
     v[k]=def;
@@ -83,8 +92,8 @@ for(const [box,set] of Object.entries(controls))
     l.innerHTML=`${name}: <output>${def}</output><input type="range" id="${k}" min="${min}" max="${max}" value="${def}">`;
     $(box).append(l);
     const i=l.querySelector('input');
-    i.oninput=()=>{v[k]=+i.value;l.querySelector('output').value=i.value;draw();if(box==='trim'&&!playing&&!recorder)showLength()};
-    i.onchange=()=>{if(playing)play()};
+    i.oninput=()=>{v[k]=+i.value;if(fxKeys.includes(k)&&parts[sel])parts[sel].fx[k]=v[k];l.querySelector('output').value=i.value;draw();if(box==='trim'&&!playing&&!recorder)showLength()};
+    i.onchange=()=>edited();
   }
 
 const presets={
@@ -107,14 +116,14 @@ for(const [name,p] of Object.entries(presets)){
     const all={lowcut:80,...p};
     for(const k in all){$(k).value=all[k];$(k).dispatchEvent(new Event('input'))}
     [...$('presets').children].forEach(x=>x.setAttribute('aria-pressed',x===b));
-    if(playing)play();
+    edited();
   };
   $('presets').append(b);
 }
 
 const notes={'C major':[48,55,60,64],'G major':[43,55,59,62],'D major':[50,57,62,66],'A minor':[45,52,57,60],'E minor':[40,52,55,59],'F major':[41,53,57,60]};
 for(const n in notes)$('chord').add(new Option(n,n));
-$('chord').onchange=()=>{if(playing)play()};
+$('chord').onchange=()=>edited();
 
 // Wallpapers are a repeating emoji tile, so no image files are needed
 function setWallpaper(icon){
@@ -153,24 +162,40 @@ async function listTakes(){
     const row=document.createElement('div'),pick=document.createElement('button'),del=document.createElement('button');
     row.className='row';del.className='del';del.textContent='Delete';
     pick.textContent=item.name;pick.setAttribute('aria-pressed',item.id===current);
-    pick.onclick=()=>{if(recorder)return;stop();current=item.id;load(new Blob([item.data]));listTakes()};
+    pick.onclick=async()=>{
+      if(recorder)return;
+      stop();current=item.id;
+      const fresh=await store('readonly',o=>o.get(item.id));
+      if(!await load(new Blob([fresh.data])))return;
+      if(fresh.parts){parts=fresh.parts;showSection(0)}
+      listTakes();
+    };
+    const ren=document.createElement('button');
+    ren.className='del';ren.textContent='Rename';
+    ren.onclick=async()=>{
+      const name=prompt('Name this take',item.name)?.trim();
+      if(!name)return;
+      const fresh=await store('readonly',o=>o.get(item.id));
+      await store('readwrite',o=>o.put({...fresh,name}));
+      listTakes();
+    };
     del.onclick=async()=>{
       if(recorder||!confirm(`Delete "${item.name}"?`))return;
       await store('readwrite',o=>o.delete(item.id));
       if(item.id===current){
-        stop();take=wav=current=null;$('play').disabled=$('save').disabled=true;draw();showLength();
+        stop();take=wav=current=null;parts=[];$('sections').textContent='';$('play').disabled=$('save').disabled=true;draw();showLength();
       }
       listTakes();
     };
-    row.append(pick,del);$('takes').append(row);
+    row.append(pick,ren,del);$('takes').append(row);
   }
 }
 async function keep(blob,name){
-  stop();
+  stop();current=null;
   if(!await load(blob))return;
   try{
     const id=Date.now(),data=await blob.arrayBuffer();
-    await store('readwrite',o=>o.put({id,data,name:name||`Take, ${new Date(id).toLocaleString()}`}));
+    await store('readwrite',o=>o.put({id,data,parts,name:name||`Take, ${new Date(id).toLocaleString()}`}));
     current=id;await listTakes();
   }catch{say('This take could not be saved on the device. Export it to keep it.')}
 }
@@ -185,6 +210,7 @@ async function load(blob){
     take=await ctx().decodeAudioData(await blob.arrayBuffer());
     $('play').disabled=$('save').disabled=false;wav=null;$('save').textContent='Export WAV';
     for(const [k,x] of [['start',0],['end',100]]){$(k).value=x;$(k).dispatchEvent(new Event('input'))}
+    cursor=.5;parts=[{at:0,fx:snapshot()}];showSection(0);
     say('Take loaded. Pick a voice style, then tap Play.');return true;
   }catch{say('That audio could not be read. Try a WAV, M4A or MP3 file.')}
 }
@@ -214,94 +240,187 @@ function draw(){
   const c=$('wave'),g=c.getContext('2d'),w=c.width=c.clientWidth*2,h=c.height=360;
   if(!take)return;
   const d=take.getChannelData(0),step=Math.max(1,Math.floor(d.length/w));
-  const style=getComputedStyle(document.documentElement);
+  const style=getComputedStyle(document.documentElement),color=n=>style.getPropertyValue(n);
+  const from=parts[sel]?.at??0,to=parts[sel+1]?.at??1;
   for(let x=0;x<w;x+=3){
     let peak=0;
     for(let i=x*step;i<(x+1)*step&&i<d.length;i++)peak=Math.max(peak,Math.abs(d[i]));
-    const p=x/w*100;
-    g.fillStyle=style.getPropertyValue(p>=v.start&&p<=v.end?'--accent':'--line');
+    const f=x/w,kept=f*100>=v.start&&f*100<=v.end;
+    g.fillStyle=color(!kept?'--line':f>=from&&f<to?'--accent':'--soft');
     g.fillRect(x,h/2-peak*h/2,2,Math.max(2,peak*h));
   }
+  g.fillStyle=color('--ink');
+  parts.slice(1).forEach(p=>g.fillRect(p.at*w,0,3,h));
+  g.fillStyle=color('--rec');g.fillRect(cursor*w,0,4,h);
+}
+$('wave').onclick=e=>{
+  const r=$('wave').getBoundingClientRect();
+  cursor=(e.clientX-r.left)/r.width;
+  const i=parts.findLastIndex(p=>p.at<=cursor);
+  if(i>=0)showSection(i);
+};
+const snapshot=()=>Object.fromEntries(fxKeys.map(k=>[k,v[k]]));
+function showSection(i){
+  sel=i;
+  for(const k of fxKeys){
+    v[k]=parts[i].fx[k];$(k).value=v[k];$(k).parentElement.querySelector('output').value=v[k];
+  }
+  [...$('presets').children].forEach(b=>b.setAttribute('aria-pressed',false));
+  $('sections').textContent='';
+  parts.forEach((p,n)=>{
+    const b=document.createElement('button');
+    b.textContent=`Section ${n+1} (${clock(p.at*take.duration)})`;b.setAttribute('aria-pressed',n===sel);
+    b.onclick=()=>showSection(n);$('sections').append(b);
+  });
+  draw();
+}
+$('split').onclick=()=>{
+  if(!take||recorder)return;
+  if(parts.some(p=>Math.abs(p.at-cursor)*take.duration<.3)||(1-cursor)*take.duration<.3){say('Move the marker farther from a split or the end.');return}
+  const i=parts.findLastIndex(p=>p.at<cursor);
+  parts.splice(i+1,0,{at:cursor,fx:{...parts[i].fx}});
+  showSection(i+1);edited();
+};
+$('join').onclick=()=>{
+  if(!take||recorder||!sel)return;
+  parts.splice(sel,1);showSection(sel-1);edited();
+};
+// Any change makes an old export stale, and is saved with the take
+async function edited(){
+  wav=null;$('save').textContent='Export WAV';
+  if(playing)play();
+  if(!current)return;
+  try{
+    const id=current,copy=structuredClone(parts),item=await store('readonly',o=>o.get(id));
+    if(item)await store('readwrite',o=>o.put({...item,parts:copy}));
+  }catch{say('Your section settings could not be saved.')}
 }
 addEventListener('resize',draw);
 
-// Trim the take and quiet the gaps between phrases
-function prepare(c){
-  const sr=take.sampleRate,a=Math.floor(take.length*v.start/100),b=Math.floor(take.length*v.end/100);
-  const out=c.createBuffer(1,Math.max(1,b-a),sr),d=out.getChannelData(0);
-  d.set(take.getChannelData(0).subarray(a,a+d.length));
-  const limit=v.gate/100*.08,fall=Math.exp(-1/(sr*.08));
-  let env=0,gain=1;
+// Changes pitch without changing length: stretch with overlapping grains, then resample
+function shift(d,semi,sr){
+  if(!semi)return d;
+  const r=2**(semi/12),n=Math.floor(sr*.04),hop=n>>1,reach=n>>2;
+  const long=new Float32Array(Math.ceil(d.length*r)+n);
+  let last=-hop;
+  for(let o=0;o+n<long.length;o+=hop){
+    const guess=Math.round(o/r),want=last+hop;
+    let best=guess,score=-Infinity;
+    if(o)for(let k=-reach;k<=reach;k+=4){
+      let sum=0;
+      for(let i=0;i<hop;i+=4)sum+=(d[guess+k+i]||0)*(d[want+i]||0);
+      if(sum>score){score=sum;best=guess+k}
+    }
+    for(let i=0;i<n;i++)long[o+i]+=(d[best+i]||0)*(.5-.5*Math.cos(2*Math.PI*i/n));
+    last=best;
+  }
+  return d.map((_,i)=>{const x=i*r,j=Math.floor(x);return long[j]+((long[j+1]||0)-long[j])*(x-j)});
+}
+// Cut out one section, gate it, change its pitch and fade its edges
+function prepare(c,a,b,f){
+  const sr=take.sampleRate,d=take.getChannelData(0).slice(a,b);
+  const limit=f.gate/100*.08,fall=Math.exp(-1/(sr*.08));
+  let env=0,level=1;
   for(let i=0;i<d.length;i++){
     env=Math.max(Math.abs(d[i]),env*fall);
-    gain+=((env<limit?.08:1)-gain)*.002;
-    d[i]*=gain;
+    level+=((env<limit?.08:1)-level)*.002;
+    d[i]*=level;
   }
+  const out=c.createBuffer(1,d.length,sr),m=out.getChannelData(0);
+  m.set(shift(d,f.pitch,sr));
+  if(f.harmvol)shift(d,f.pitch+f.harmony,sr).forEach((x,i)=>m[i]+=x*f.harmvol/130);
+  const fade=Math.min(sr*.008,m.length/2);
+  for(let i=0;i<fade;i++){m[i]*=i/fade;m[m.length-1-i]*=i/fade}
   return out;
 }
 
 // The same signal chain is used for playback and export
-function build(c,buf){
+function build(c){
   const node=(n,props={})=>{for(const k in props){const t=n[k];t instanceof AudioParam?t.value=props[k]:n[k]=props[k]}return n};
   const gain=x=>node(c.createGain(),{gain:x});
   const filter=(type,frequency,g=0)=>node(c.createBiquadFilter(),{type,frequency,gain:g});
   const master=node(c.createDynamicsCompressor(),{threshold:-3,knee:0,ratio:20,attack:.002});
   master.connect(c.destination);
-  const src=node(c.createBufferSource(),{buffer:buf});
-  const chain=[src,filter('highpass',v.lowcut),filter('lowshelf',220,v.warmth),filter('peaking',3200,v.presence),
-    filter('highshelf',9000,v.air),node(c.createDynamicsCompressor(),{threshold:-v.comp*.4,ratio:1+v.comp/20,attack:.005,release:.15}),gain(1+v.comp/200)];
-  chain.reduce((a,b)=>a.connect(b));
-  const voice=chain.at(-1),sources=[src];
-  voice.connect(master);
-
-  for(const [time,rate] of [[.018,.7],[.031,.9]]){
-    const d=node(c.createDelay(),{delayTime:time}),lfo=node(c.createOscillator(),{frequency:rate}),depth=gain(.003);
-    lfo.connect(depth).connect(d.delayTime);
-    voice.connect(d).connect(gain(v.double/200)).connect(master);
-    sources.push(lfo);
-  }
-  const echo=node(c.createDelay(),{delayTime:.32});
-  voice.connect(gain(v.echo/150)).connect(echo);
-  echo.connect(gain(.35)).connect(echo);
-  echo.connect(master);
-
+  const sources=[];
+  const osc=(frequency,depth,target,when=0,type='sine')=>{
+    const o=node(c.createOscillator(),{type,frequency});
+    o.connect(gain(depth)).connect(target);sources.push([o,when]);
+  };
   const ir=c.createBuffer(2,c.sampleRate*2.5,c.sampleRate);
   for(let ch=0;ch<2;ch++){
     const d=ir.getChannelData(ch);
     for(let i=0;i<d.length;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/d.length,3);
   }
-  voice.connect(node(c.createConvolver(),{buffer:ir})).connect(gain(v.reverb/100)).connect(master);
+
+  const sr=take.sampleRate,first=Math.floor(take.length*v.start/100),end=Math.floor(take.length*v.end/100);
+  const length=Math.max(0,end-first)/sr;
+  parts.forEach((part,n)=>{
+    const a=Math.max(first,Math.floor(part.at*take.length));
+    const b=Math.min(end,Math.floor((parts[n+1]?.at??1)*take.length));
+    if(b<=a)return;
+    const f=part.fx,when=(a-first)/sr;
+    const src=node(c.createBufferSource(),{buffer:prepare(c,a,b,f)});
+    sources.push([src,when]);
+    const shaper=c.createWaveShaper();
+    if(f.grit){
+      const k=1+f.grit/5;
+      shaper.curve=Float32Array.from({length:1024},(_,i)=>Math.tanh(k*(i/511.5-1))/Math.tanh(k));
+    }
+    const chain=[src,filter('highpass',f.lowcut),filter('lowshelf',220,f.warmth),filter('peaking',3200,f.presence),
+      filter('highshelf',9000,f.air),node(c.createDynamicsCompressor(),{threshold:-f.comp*.4,ratio:1+f.comp/20,attack:.005,release:.15}),gain(1+f.comp/200),shaper];
+    chain.reduce((x,y)=>x.connect(y));
+
+    const robot=f.robot/100,mix=gain(1),ring=gain(0);
+    shaper.connect(gain(1-robot)).connect(mix);
+    shaper.connect(ring).connect(gain(robot)).connect(mix);
+    osc(55,1,ring.gain,when);
+    const vib=node(c.createDelay(),{delayTime:.008}),voice=gain(1-f.tremolo/200);
+    osc(5.5,f.wobble/100*.003,vib.delayTime,when);
+    osc(6,f.tremolo/200,voice.gain,when);
+    mix.connect(vib).connect(voice).connect(master);
+
+    for(const [time,rate] of [[.018,.7],[.031,.9]]){
+      const d=node(c.createDelay(),{delayTime:time});
+      osc(rate,.003,d.delayTime,when);
+      voice.connect(d).connect(gain(f.double/200)).connect(master);
+    }
+    const echo=node(c.createDelay(),{delayTime:.32});
+    voice.connect(gain(f.echo/150)).connect(echo);
+    echo.connect(gain(.35)).connect(echo);
+    echo.connect(master);
+    voice.connect(node(c.createConvolver(),{buffer:ir})).connect(gain(f.reverb/100)).connect(master);
+  });
 
   if($('chord').value){
     const soft=filter('lowpass',900),level=gain(0),t=c.currentTime;
     level.gain.setValueAtTime(0,t);
     level.gain.linearRampToValueAtTime(v.padvol/1500,t+.4);
-    level.gain.setValueAtTime(v.padvol/1500,t+Math.max(.4,buf.duration));
-    level.gain.linearRampToValueAtTime(0,t+buf.duration+1.5);
+    level.gain.setValueAtTime(v.padvol/1500,t+Math.max(.4,length));
+    level.gain.linearRampToValueAtTime(0,t+length+1.5);
     soft.connect(level).connect(master);
-    for(const n of notes[$('chord').value])for(const detune of [-7,7]){
-      const o=node(c.createOscillator(),{type:'sawtooth',frequency:440*2**((n-69)/12),detune});
-      o.connect(soft);sources.push(o);
+    for(const m of notes[$('chord').value])for(const detune of [-7,7]){
+      const o=node(c.createOscillator(),{type:'sawtooth',frequency:440*2**((m-69)/12),detune});
+      o.connect(soft);sources.push([o,0]);
     }
   }
-  return {src,sources,length:buf.duration+2.5};
+  return {sources,length};
 }
 
 function stop(){
   if(!playing)return;
-  playing.sources.forEach(s=>s.stop());
+  playing.sources.forEach(([s])=>s.stop());
   playing.master.close();playing=null;$('play').textContent='Play';
   clearInterval(ticker);showLength();
 }
 function play(){
   stop();session('playback');
   const c=new AudioContext();c.resume();
-  const buf=prepare(c),g=build(c,buf);
-  g.sources.forEach(s=>s.start());
+  const g=build(c);
+  g.sources.forEach(([s,when])=>s.start(when));
   playing={sources:g.sources,master:c};$('play').textContent='Stop';
   const mine=playing;
-  ticker=setInterval(()=>$('time').textContent=`${clock(Math.min(c.currentTime,buf.duration))} / ${clock(buf.duration)}`,200);
-  setTimeout(()=>{if(playing===mine)stop()},g.length*1000);
+  ticker=setInterval(()=>$('time').textContent=`${clock(Math.min(c.currentTime,g.length))} / ${clock(g.length)}`,200);
+  setTimeout(()=>{if(playing===mine)stop()},(g.length+2.5)*1000);
 }
 $('play').onclick=()=>playing?stop():play();
 
@@ -327,9 +446,9 @@ $('save').onclick=async()=>{
     wav=null;$('save').textContent='Export WAV';return;
   }
   stop();say('Preparing your file…');
-  const probe=prepare(ctx());
-  const off=new OfflineAudioContext(2,Math.ceil((probe.duration+2.5)*probe.sampleRate),probe.sampleRate);
-  build(off,probe).sources.forEach(s=>s.start());
+  const sr=take.sampleRate,seconds=take.duration*Math.max(0,v.end-v.start)/100;
+  const off=new OfflineAudioContext(2,Math.ceil((seconds+2.5)*sr),sr);
+  build(off).sources.forEach(([s,when])=>s.start(when));
   wav=toWav(await off.startRendering());
   $('save').textContent='Save file';say('Ready. Tap Save file.');
 };
